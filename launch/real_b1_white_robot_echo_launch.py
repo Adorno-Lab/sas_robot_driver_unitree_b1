@@ -24,13 +24,14 @@ def generate_launch_description():
             namespace="sas_b1",
             output="screen",
             parameters=[{
-                "robot_name": "b1_1",
                 "thread_sampling_time_sec": 0.002,
                 "mode": "None",
                 "LIE_DOWN_ROBOT_WHEN_DEINITIALIZE": False,
                 "ROBOT_IP": "192.168.8.170", #192.168.123.220
                 "ROBOT_PORT": 8082,
-            }]
+            }],
+            # The emergency stop of the lab publishes on /sas/set/shutdown, as the launch files of the Z1 driver.
+            remappings=[('~/set/shutdown', '/sas/set/shutdown')],
         ),
 
     ])

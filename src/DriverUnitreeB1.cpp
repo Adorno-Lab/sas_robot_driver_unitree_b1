@@ -23,7 +23,15 @@
 # ################################################################*/
 
 #include "DriverUnitreeB1.hpp"
-#include <unitree_legged_sdk/unitree_legged_sdk.h>
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <stdexcept>
+#include <thread>
+#include <unitree_legged_sdk/comm.h>
+#include <unitree_legged_sdk/quadruped.h>
+#include <unitree_legged_sdk/safety.h>
+#include <unitree_legged_sdk/udp.h>
 
 
 bool flag_in_custom_flags(const DriverUnitreeB1::CUSTOM_FLAGS& flag,
@@ -37,21 +45,17 @@ class DriverUnitreeB1::Impl
 public:
     std::shared_ptr<UNITREE_LEGGED_SDK::Safety> safe_;
     std::shared_ptr<UNITREE_LEGGED_SDK::UDP>    udp_;
-    UNITREE_LEGGED_SDK::LowCmd low_cmd_;
-    UNITREE_LEGGED_SDK::LowState low_state_;
+    UNITREE_LEGGED_SDK::LowCmd low_cmd_{};
+    UNITREE_LEGGED_SDK::LowState low_state_{};
 
-    UNITREE_LEGGED_SDK::HighCmd high_cmd_;
-    UNITREE_LEGGED_SDK::HighState high_state_;
+    UNITREE_LEGGED_SDK::HighCmd high_cmd_{};
+    UNITREE_LEGGED_SDK::HighState high_state_{};
 
     std::vector<int> FR_index_ = {UNITREE_LEGGED_SDK::FR_0, UNITREE_LEGGED_SDK::FR_1, UNITREE_LEGGED_SDK::FR_2};
     std::vector<int> FL_index_ = {UNITREE_LEGGED_SDK::FL_0, UNITREE_LEGGED_SDK::FL_1, UNITREE_LEGGED_SDK::FL_2};
     std::vector<int> RL_index_ = {UNITREE_LEGGED_SDK::RL_0, UNITREE_LEGGED_SDK::RL_1, UNITREE_LEGGED_SDK::RL_2};
     std::vector<int> RR_index_ = {UNITREE_LEGGED_SDK::RR_0, UNITREE_LEGGED_SDK::RR_1, UNITREE_LEGGED_SDK::RR_2};
 
-    std::shared_ptr<UNITREE_LEGGED_SDK::LoopFunc> loop_control_;
-    std::shared_ptr<UNITREE_LEGGED_SDK::LoopFunc> loop_echo_state_;
-    std::shared_ptr<UNITREE_LEGGED_SDK::LoopFunc> loop_udpSend_;
-    std::shared_ptr<UNITREE_LEGGED_SDK::LoopFunc> loop_udpRecv_;
     Impl()
     {
 
@@ -61,8 +65,8 @@ public:
 
 /**
  * @brief DriverUnitreeB1::DriverUnitreeB1 constructor of the class
- * @param st_break_loops Use this flag to break internal loops. This is useful to stop the robot using a signal
- *              interruption by the user.
+ * @param shutdown_signaler The shutdown is requested through it if an exception is thrown in a thread of the
+ *              driver (the robot is also commanded to stop). It is usually the one called by the SIGINT handler.
  * @param mode  The operation mode. Select the control strategy to command the robot.
  * @param level The control level to be used. HIGH or LOW.
  *              The HIGH level is used to send task space commands
@@ -87,7 +91,7 @@ public:
  *          // This class follows the SmartArmStack driver principles, in which four methods are required to
  *          // start and finish the robot communication.
  *
-            DriverUnitreeB1 B1(&kill_this_process,
+            DriverUnitreeB1 B1(shutdown_signaler,
                             DriverUnitreeB1::MODE::VelocityControl, // Driver mode
                             DriverUnitreeB1::LEVEL::HIGH,       // Level mode
                             true,   //verbosity
@@ -109,7 +113,7 @@ public:
             B1.disconnect();    // Fourth method to be called. It is required to deinitialize before disconnecting.
 
  */
-DriverUnitreeB1::DriverUnitreeB1(std::atomic_bool *st_break_loops,
+DriverUnitreeB1::DriverUnitreeB1(const std::shared_ptr<marinholab::sas::core::ShutdownSignaler> &shutdown_signaler,
                                            const MODE &mode,
                                            const LEVEL &level,
                                            const bool &verbosity,
@@ -119,7 +123,7 @@ DriverUnitreeB1::DriverUnitreeB1(std::atomic_bool *st_break_loops,
                                            const int &TARGET_PORT,
                                            const int &LOCAL_PORT,
                                            const std::vector<CUSTOM_FLAGS>& custom_flags):
-    st_break_loops_{st_break_loops},
+    shutdown_signaler_{shutdown_signaler},
     custom_flags_{custom_flags},
     ip_{TARGET_IP},
     port_{TARGET_PORT},
@@ -127,6 +131,9 @@ DriverUnitreeB1::DriverUnitreeB1(std::atomic_bool *st_break_loops,
     timeout_in_milliseconds_{TIMEOUT_IN_MILLISECONDS},
     LIE_DOWN_ROBOT_WHEN_DEINITIALIZE_{LIE_DOWN_ROBOT_WHEN_DEINITIALIZE}
 {
+    if (!shutdown_signaler_)
+        throw std::invalid_argument("DriverUnitreeB1::DriverUnitreeB1. The shutdown signaler is null.");
+
     impl_        = std::make_shared<DriverUnitreeB1::Impl>();
     impl_->safe_ = std::make_shared<UNITREE_LEGGED_SDK::Safety>(UNITREE_LEGGED_SDK::LeggedType::B1);
     impl_->udp_  = std::make_shared<UNITREE_LEGGED_SDK::UDP>
@@ -142,17 +149,8 @@ DriverUnitreeB1::DriverUnitreeB1(std::atomic_bool *st_break_loops,
     else
         impl_->udp_->InitCmdData(impl_->high_cmd_);
 
+    // Locks the process memory (mlockall) and requests real-time scheduling for the calling thread.
     UNITREE_LEGGED_SDK::InitEnvironment();
-
-    /*
-    UNITREE_LEGGED_SDK::LoopFunc loop_control("control_loop", dt_, boost::bind(&RobotDriverUnitreeB1::RobotControl, this));
-    UNITREE_LEGGED_SDK::LoopFunc loop_udpSend("udp_send", dt_, 3,  boost::bind(&RobotDriverUnitreeB1::UDPSend, this));
-    UNITREE_LEGGED_SDK::LoopFunc loop_udpRecv("udp_recv", dt_, 3,  boost::bind(&RobotDriverUnitreeB1::UDPRecv, this));
-    */
-    impl_->loop_control_    = std::make_shared<UNITREE_LEGGED_SDK::LoopFunc>("control_loop", dt_, boost::bind(&DriverUnitreeB1::_robot_control,this));
-    impl_->loop_echo_state_ = std::make_shared<UNITREE_LEGGED_SDK::LoopFunc>("echo_state_loop", dt_, boost::bind(&DriverUnitreeB1::_robot_update,this));
-    impl_->loop_udpSend_    = std::make_shared<UNITREE_LEGGED_SDK::LoopFunc>("udp_send", dt_, 3,  boost::bind(&DriverUnitreeB1::_UDPSend, this));
-    impl_->loop_udpRecv_    = std::make_shared<UNITREE_LEGGED_SDK::LoopFunc>("udp_recv", dt_, 3,  boost::bind(&DriverUnitreeB1::_UDPRecv, this));
 
     ip_ = TARGET_IP;
     port_ = TARGET_PORT;
@@ -160,6 +158,16 @@ DriverUnitreeB1::DriverUnitreeB1(std::atomic_bool *st_break_loops,
     std::cerr<<"ROBOT_PORT: "<<port_<<std::endl;
 
 
+}
+
+/**
+ * @brief DriverUnitreeB1::~DriverUnitreeB1 stops the threads before the members they use are destroyed.
+ *        This matters only if deinitialize() was not called (e.g. an exception was thrown).
+ */
+DriverUnitreeB1::~DriverUnitreeB1()
+{
+    _stop_control_thread();
+    _stop_state_thread();
 }
 
 /**
@@ -199,6 +207,7 @@ int DriverUnitreeB1::get_motiontime() const
  */
 uint32_t DriverUnitreeB1::get_realtime_controller() const
 {
+    std::scoped_lock lock(data_mutex_);
     return tick_;
 }
 
@@ -208,6 +217,7 @@ uint32_t DriverUnitreeB1::get_realtime_controller() const
  */
 int DriverUnitreeB1::get_state_of_charge() const
 {
+    std::scoped_lock lock(data_mutex_);
     return state_of_charge_;
 }
 
@@ -236,6 +246,7 @@ std::string DriverUnitreeB1::get_status_message() const
  */
 std::vector<unsigned long long> DriverUnitreeB1::get_udp_status()
 {
+    std::scoped_lock lock(udp_status_mutex_);
     return upd_status_;
 }
 
@@ -249,29 +260,12 @@ bool DriverUnitreeB1::get_connection_status()
 }
 
 /**
- * @brief DriverUnitreeB1::_UDPRecv receives data from the UDP communication. This callback method is used by loop_udpRecv_.
- */
-void DriverUnitreeB1::_UDPRecv()
-{
-    impl_->udp_->Recv();
-    _update_udp_status();
-}
-
-/**
- * @brief DriverUnitreeB1::_UDPSend sends data using the UDP communication. This callback method is used by loop_udpSend_.
- */
-void DriverUnitreeB1::_UDPSend()
-{
-    impl_->udp_->Send();
-    _update_udp_status();
-}
-
-/**
  * @brief DriverUnitreeB1::_update_udp_status updates the UDP status if the data is initialised.
  *
  */
 void DriverUnitreeB1::_update_udp_status()
 {
+    std::scoped_lock lock(udp_status_mutex_);
     upd_status_.at(0) = impl_->udp_->udpState.TotalCount >0 ? impl_->udp_->udpState.TotalCount : 0;
     upd_status_.at(1) = impl_->udp_->udpState.SendCount  >0 ? impl_->udp_->udpState.SendCount : 0;
     upd_status_.at(2) = impl_->udp_->udpState.RecvCount  >0 ? impl_->udp_->udpState.RecvCount : 0;
@@ -372,9 +366,7 @@ void DriverUnitreeB1::connect()
 {
     if (current_status_ == STATUS::IDLE)
     {
-        impl_->loop_udpSend_->start();
-        impl_->loop_udpRecv_->start();
-        impl_->loop_echo_state_->start();
+        _start_state_thread();
 
         status_msg_ = "connecting...";
         for (int i=0;i<timeout_in_milliseconds_;i++)
@@ -395,11 +387,11 @@ void DriverUnitreeB1::connect()
         {
             current_status_ = STATUS::IDLE;
             status_msg_ = "Connection failed!";
-            impl_->loop_udpSend_->shutdown();
-            impl_->loop_udpRecv_->shutdown();
-            impl_->loop_echo_state_->shutdown();
+            _stop_state_thread();
             _show_status();
-            //throw std::runtime_error("Unestablished connection with the B1 robot!");
+            throw std::runtime_error("DriverUnitreeB1::connect. Unestablished connection with the B1 robot at "
+                                     + ip_ + ":" + std::to_string(port_) + " after "
+                                     + std::to_string(timeout_in_milliseconds_) + " ms.");
         }
 
 
@@ -438,12 +430,11 @@ void DriverUnitreeB1::initialize()
                     std::cerr<<"RobotDriverUnitreeB1::initialize. VelocityControl in low-level mode is not available. "<<std::endl;
                     deinitialize();
                 }else { //HIGH LEVEL
-                        status_msg_ = "finishing echo state loop.";
+                        status_msg_ = "finishing state thread.";
                         _show_status();
-                        impl_->loop_echo_state_->shutdown();
-                        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                        impl_->loop_control_->start();
-                        status_msg_ = "starting control loop.";
+                        _stop_state_thread();
+                        _start_control_thread();
+                        status_msg_ = "starting control thread.";
                         _show_status();
                     }
                 break;
@@ -473,20 +464,38 @@ void DriverUnitreeB1::initialize()
  */
 void DriverUnitreeB1::deinitialize()
 {
+    // Without a successful connect(), no thread is running to finish the motion. This happens, for instance,
+    // when the SAS driver calls deinitialize() after connect() threw, or when deinitialize() is called twice.
+    if (current_status_ != STATUS::CONNECTED && current_status_ != STATUS::INITIALIZED)
+    {
+        std::cerr<<"DriverUnitreeB1::deinitialize. The driver is not connected. Nothing to deinitialize."<<std::endl;
+        return;
+    }
+
     //wait to finish;
     finish_motion_to_deinitialize_ = true;
     std::cerr<<"Waiting to deinitialize..."<<std::endl;
+
+    // The timeout only triggers if the thread that finishes the motion is no longer running.
+    const unsigned long long timeout_in_milliseconds = (LIE_DOWN_ROBOT_WHEN_DEINITIALIZE_ ?
+                                                        4*lie_down_phase_duration_ : quick_stop_duration_)
+                                                       + stand_exit_duration_ + deinitialize_timeout_margin_;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_in_milliseconds);
     while(!the_robot_is_ready_to_deinitialize_){
+        if (std::chrono::steady_clock::now() > deadline)
+        {
+            std::cerr<<"DriverUnitreeB1::deinitialize. The robot did not finish the motion after "
+                     <<timeout_in_milliseconds<<" ms. Stopping the threads anyway."<<std::endl;
+            break;
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     };
 
     std::cerr<<"We are ready to deinitialize!"<<std::endl;
-    impl_->loop_udpSend_->shutdown();
-    impl_->loop_udpRecv_->shutdown();
-    impl_->loop_echo_state_->shutdown();
-    impl_->loop_control_->shutdown();
+    _stop_control_thread();
+    _stop_state_thread();
 
-    status_msg_ = "All loops are shutdown!";
+    status_msg_ = "All threads are stopped!";
     _show_status();
 
     current_status_ = STATUS::DEINITIALIZED;
@@ -510,6 +519,7 @@ void DriverUnitreeB1::disconnect()
  */
 std::tuple<VectorXd, VectorXd, VectorXd, VectorXd> DriverUnitreeB1::get_leg_joint_positions() const
 {
+    std::scoped_lock lock(data_mutex_);
     //uFR, uFL, uRR, uRL
     return {qFR_, qFL_, qRR_, qRL_};
 }
@@ -521,6 +531,7 @@ std::tuple<VectorXd, VectorXd, VectorXd, VectorXd> DriverUnitreeB1::get_leg_join
  */
 VectorXd DriverUnitreeB1::get_joint_positions(const BRANCH &branch) const
 {
+    std::scoped_lock lock(data_mutex_);
     switch (branch){
 
     case BRANCH::FR:
@@ -544,6 +555,7 @@ VectorXd DriverUnitreeB1::get_joint_positions(const BRANCH &branch) const
  */
 VectorXd DriverUnitreeB1::get_joint_velocities(const BRANCH &branch) const
 {
+    std::scoped_lock lock(data_mutex_);
     switch (branch){
 
     case BRANCH::FR:
@@ -568,6 +580,7 @@ VectorXd DriverUnitreeB1::get_joint_velocities(const BRANCH &branch) const
  */
 VectorXd DriverUnitreeB1::get_joint_accelerations(const BRANCH &branch) const
 {
+    std::scoped_lock lock(data_mutex_);
     switch (branch){
 
     case BRANCH::FR:
@@ -592,6 +605,7 @@ VectorXd DriverUnitreeB1::get_joint_accelerations(const BRANCH &branch) const
  */
 VectorXd DriverUnitreeB1::get_joint_estimated_torques(const BRANCH &branch) const
 {
+    std::scoped_lock lock(data_mutex_);
     switch (branch){
 
     case BRANCH::FR:
@@ -616,6 +630,7 @@ VectorXd DriverUnitreeB1::get_joint_estimated_torques(const BRANCH &branch) cons
  */
 VectorXd DriverUnitreeB1::get_joint_temperatures(const BRANCH &branch) const
 {
+    std::scoped_lock lock(data_mutex_);
     switch (branch){
 
     case BRANCH::FR:
@@ -634,11 +649,33 @@ VectorXd DriverUnitreeB1::get_joint_temperatures(const BRANCH &branch) const
 
 /**
  * @brief DriverUnitreeB1::get_IMU_orientation returns the IMU-based estimated orientation.
- * @return
+ * @return A unit quaternion, or DQ(0) until the first message of the robot arrives.
  */
 DQ DriverUnitreeB1::get_IMU_orientation() const
 {
+    std::scoped_lock lock(data_mutex_);
     return IMU_orientation_;
+}
+
+/**
+ * @brief DriverUnitreeB1::get_IMU_rpy_angles returns the roll, pitch, and yaw angles reported by the IMU.
+ * @return The angles (unit: rad) in the order roll, pitch, yaw.
+ */
+Vector3d DriverUnitreeB1::get_IMU_rpy_angles() const
+{
+    std::scoped_lock lock(data_mutex_);
+    return IMU_rpy_;
+}
+
+/**
+ * @brief DriverUnitreeB1::get_last_IMU_orientation_when_robot_stopped returns the IMU orientation recorded while
+ *        the commanded high-level speeds are zero. While the robot walks, it keeps the last recorded value.
+ * @return The IMU orientation. It is DQ(1) before the control thread runs.
+ */
+DQ DriverUnitreeB1::get_last_IMU_orientation_when_robot_stopped() const
+{
+    std::scoped_lock lock(data_mutex_);
+    return last_IMU_orientation_when_robot_stopped_;
 }
 
 /**
@@ -647,6 +684,7 @@ DQ DriverUnitreeB1::get_IMU_orientation() const
  */
 DQ DriverUnitreeB1::get_IMU_gyroscope() const
 {
+    std::scoped_lock lock(data_mutex_);
     return IMU_gyroscope_;
 }
 
@@ -656,6 +694,7 @@ DQ DriverUnitreeB1::get_IMU_gyroscope() const
  */
 DQ DriverUnitreeB1::get_IMU_accelerometer() const
 {
+    std::scoped_lock lock(data_mutex_);
     return IMU_accelerometer_;
 }
 
@@ -665,6 +704,7 @@ DQ DriverUnitreeB1::get_IMU_accelerometer() const
  */
 DQ DriverUnitreeB1::get_odometry_position() const
 {
+    std::scoped_lock lock(data_mutex_);
     return odometry_position_;
 }
 
@@ -674,6 +714,7 @@ DQ DriverUnitreeB1::get_odometry_position() const
  */
 double DriverUnitreeB1::get_body_height() const
 {
+    std::scoped_lock lock(data_mutex_);
     return body_height_;
 }
 
@@ -685,14 +726,21 @@ double DriverUnitreeB1::get_body_height() const
  */
 DQ DriverUnitreeB1::get_IMU_pose() const
 {
-    const DQ& r = IMU_orientation_;
+    DQ r;
+    VectorXd vec_auxp;
+    double body_height;
+    {
+        std::scoped_lock lock(data_mutex_);
+        r = IMU_orientation_;
+        vec_auxp = odometry_position_.vec4();
+        body_height = body_height_;
+    }
 
     // This value is used to match the height in the CoppeliaSim model
     const double hoffset = 0.025;
-    const VectorXd vec_auxp = odometry_position_.vec4();
     const double x = vec_auxp(1);
     const double y = vec_auxp(2);
-    const double z = body_height_ + hoffset;
+    const double z = body_height + hoffset;
     const DQ p = x*i_ + y*j_ + z*k_;
 
     return (r + E_*0.5*p*r).normalize();
@@ -722,6 +770,7 @@ VectorXd DriverUnitreeB1::get_mobile_platform_configuration_from_IMU_pose() cons
 
 DQ DriverUnitreeB1::get_high_level_angular_velocity() const
 {
+    std::scoped_lock lock(data_mutex_);
     return high_level_angular_velocity_;
 }
 
@@ -731,6 +780,7 @@ DQ DriverUnitreeB1::get_high_level_angular_velocity() const
  */
 DQ DriverUnitreeB1::get_high_level_linear_velocity() const
 {
+    std::scoped_lock lock(data_mutex_);
     return high_level_linear_velocity_;
 }
 
@@ -741,7 +791,14 @@ DQ DriverUnitreeB1::get_high_level_linear_velocity() const
  */
 void DriverUnitreeB1::set_high_level_forward_speed(const double &forward_speed)
 {
-    high_level_forward_speed_ = forward_speed;
+    double side_speed;
+    double yaw_speed;
+    {
+        std::scoped_lock lock(data_mutex_);
+        side_speed = high_level_side_speed_;
+        yaw_speed = high_level_yaw_speed_;
+    }
+    set_high_level_speed(forward_speed, side_speed, yaw_speed);
 }
 
 /**
@@ -750,7 +807,14 @@ void DriverUnitreeB1::set_high_level_forward_speed(const double &forward_speed)
  */
 void DriverUnitreeB1::set_high_level_yaw_speed(const double &yaw_speed)
 {
-    high_level_yaw_speed_ = yaw_speed;
+    double forward_speed;
+    double side_speed;
+    {
+        std::scoped_lock lock(data_mutex_);
+        forward_speed = high_level_forward_speed_;
+        side_speed = high_level_side_speed_;
+    }
+    set_high_level_speed(forward_speed, side_speed, yaw_speed);
 }
 
 /**
@@ -761,22 +825,37 @@ void DriverUnitreeB1::set_high_level_yaw_speed(const double &yaw_speed)
  */
 void DriverUnitreeB1::set_high_level_forward_and_yaw_speed(const double &forward_speed, const double &yaw_speed)
 {
-    set_high_level_forward_speed(forward_speed);
-    set_high_level_yaw_speed(yaw_speed);
+    double side_speed;
+    {
+        std::scoped_lock lock(data_mutex_);
+        side_speed = high_level_side_speed_;
+    }
+    set_high_level_speed(forward_speed, side_speed, yaw_speed);
 }
 
 /**
  * @brief DriverUnitreeB1::set_high_level_speed sets the target forward, side and yaw speeds of the holonomic mobile platform.
- *                         This method is used when the driver is set in high-level.
+ *                         This method is used when the driver is set in high-level. The speeds are saturated to the
+ *                         ranges of the HighCmd struct: forward [-0.8, 1.2] m/s, side [-0.25, 0.25] m/s, and
+ *                         yaw [-0.75, 0.75] rad/s.
  * @param forward_speed The desired forward speed.
  * @param side_speed  The desired side speed.
  * @param yaw_speed The desired yaw speed.
+ * @throws std::invalid_argument if any speed is not finite. In that case, all speeds are set to zero.
  */
 void DriverUnitreeB1::set_high_level_speed(const double &forward_speed, const double &side_speed, const double &yaw_speed)
 {
-    high_level_forward_speed_ = forward_speed;
-    high_level_side_speed_ = side_speed;
-    high_level_yaw_speed_ = yaw_speed;
+    std::scoped_lock lock(data_mutex_);
+    if (!std::isfinite(forward_speed) || !std::isfinite(side_speed) || !std::isfinite(yaw_speed))
+    {
+        high_level_forward_speed_ = 0;
+        high_level_side_speed_ = 0;
+        high_level_yaw_speed_ = 0;
+        throw std::invalid_argument("DriverUnitreeB1::set_high_level_speed. The speeds must be finite. The robot is commanded to stop.");
+    }
+    high_level_forward_speed_ = std::clamp(forward_speed, min_forward_speed_, max_forward_speed_);
+    high_level_side_speed_ = std::clamp(side_speed, -max_side_speed_, max_side_speed_);
+    high_level_yaw_speed_ = std::clamp(yaw_speed, -max_yaw_speed_, max_yaw_speed_);
 }
 
 /**
@@ -785,6 +864,7 @@ void DriverUnitreeB1::set_high_level_speed(const double &forward_speed, const do
  */
 double DriverUnitreeB1::get_high_level_forward_speed_reference() const
 {
+    std::scoped_lock lock(data_mutex_);
     return high_level_forward_speed_;
 }
 
@@ -794,7 +874,104 @@ double DriverUnitreeB1::get_high_level_forward_speed_reference() const
  */
 double DriverUnitreeB1::get_high_level_yaw_speed_reference() const
 {
+    std::scoped_lock lock(data_mutex_);
     return high_level_yaw_speed_;
+}
+
+/**
+ * @brief DriverUnitreeB1::set_target_behavior sets what the robot does in MODE::VelocityControl: walk with the
+ *        target speeds (TARGET_BEHAVIOR::VELOCITY), or stop and stand with the target pose (TARGET_BEHAVIOR::STAND).
+ *        A change of the target behavior resets the target speeds and the target pose to zero (neutral pose), so
+ *        that an old target is never applied after the change. See _command_stand_or_leave_it() for the transitions.
+ * @param target_behavior The target behavior.
+ */
+void DriverUnitreeB1::set_target_behavior(const TARGET_BEHAVIOR &target_behavior)
+{
+    std::scoped_lock lock(data_mutex_);
+    if (target_behavior == target_behavior_)
+        return;
+    target_behavior_ = target_behavior;
+    high_level_forward_speed_ = 0;
+    high_level_side_speed_ = 0;
+    high_level_yaw_speed_ = 0;
+    stand_roll_ = 0;
+    stand_pitch_ = 0;
+    stand_yaw_ = 0;
+    stand_body_height_delta_ = 0;
+}
+
+/**
+ * @brief DriverUnitreeB1::get_target_behavior returns the target behavior.
+ * @return The target behavior.
+ */
+DriverUnitreeB1::TARGET_BEHAVIOR DriverUnitreeB1::get_target_behavior() const
+{
+    std::scoped_lock lock(data_mutex_);
+    return target_behavior_;
+}
+
+/**
+ * @brief DriverUnitreeB1::set_high_level_stand_euler_angles sets the target roll, pitch, and yaw angles of the
+ *        body while the robot stands (TARGET_BEHAVIOR::STAND). They are saturated to the ranges of the HighCmd
+ *        struct: roll [-0.3, 0.3], pitch [-0.3, 0.3], and yaw [-0.6, 0.6] rad.
+ * @param roll The roll angle (rad).
+ * @param pitch The pitch angle (rad).
+ * @param yaw The yaw angle (rad).
+ * @throws std::invalid_argument if any angle is not finite. In that case, all angles are set to zero.
+ */
+void DriverUnitreeB1::set_high_level_stand_euler_angles(const double &roll, const double &pitch, const double &yaw)
+{
+    std::scoped_lock lock(data_mutex_);
+    if (!std::isfinite(roll) || !std::isfinite(pitch) || !std::isfinite(yaw))
+    {
+        stand_roll_ = 0;
+        stand_pitch_ = 0;
+        stand_yaw_ = 0;
+        throw std::invalid_argument("DriverUnitreeB1::set_high_level_stand_euler_angles. The angles must be finite. "
+                                    "The angles are set to zero.");
+    }
+    stand_roll_ = std::clamp(roll, -max_stand_roll_, max_stand_roll_);
+    stand_pitch_ = std::clamp(pitch, -max_stand_pitch_, max_stand_pitch_);
+    stand_yaw_ = std::clamp(yaw, -max_stand_yaw_, max_stand_yaw_);
+}
+
+/**
+ * @brief DriverUnitreeB1::set_high_level_stand_body_height sets the target body height while the robot stands
+ *        (TARGET_BEHAVIOR::STAND), with respect to the default height of the robot. It is saturated to the range
+ *        of the HighCmd struct, [-0.16, 0.16] m.
+ * @param body_height_delta The body height with respect to the default height (m).
+ * @throws std::invalid_argument if the height is not finite. In that case, it is set to zero.
+ */
+void DriverUnitreeB1::set_high_level_stand_body_height(const double &body_height_delta)
+{
+    std::scoped_lock lock(data_mutex_);
+    if (!std::isfinite(body_height_delta))
+    {
+        stand_body_height_delta_ = 0;
+        throw std::invalid_argument("DriverUnitreeB1::set_high_level_stand_body_height. The height must be finite. "
+                                    "The height is set to zero.");
+    }
+    stand_body_height_delta_ = std::clamp(body_height_delta, -max_stand_body_height_delta_, max_stand_body_height_delta_);
+}
+
+/**
+ * @brief DriverUnitreeB1::get_high_level_stand_pose_reference returns the target pose while the robot stands.
+ * @return {roll, pitch, yaw, body height delta}, after the saturation.
+ */
+std::tuple<double, double, double, double> DriverUnitreeB1::get_high_level_stand_pose_reference() const
+{
+    std::scoped_lock lock(data_mutex_);
+    return {stand_roll_, stand_pitch_, stand_yaw_, stand_body_height_delta_};
+}
+
+/**
+ * @brief DriverUnitreeB1::is_standing returns true while the robot is commanded in FORCE_STAND because of
+ *        TARGET_BEHAVIOR::STAND, including the time in the neutral pose before walking again.
+ * @return true while the robot stands.
+ */
+bool DriverUnitreeB1::is_standing() const
+{
+    return standing_;
 }
 
 /**
@@ -802,7 +979,12 @@ double DriverUnitreeB1::get_high_level_yaw_speed_reference() const
  */
 void DriverUnitreeB1::show_high_mode() const
 {
-    switch(current_high_level_mode_){
+    HIGH_LEVEL_MODE current_high_level_mode;
+    {
+        std::scoped_lock lock(data_mutex_);
+        current_high_level_mode = current_high_level_mode_;
+    }
+    switch(current_high_level_mode){
 
     case HIGH_LEVEL_MODE::IDLE_DEFAULT_STAND:
         std::cerr<<"IDLE_DEFAULT_STAND"<<std::endl;
@@ -832,6 +1014,63 @@ void DriverUnitreeB1::show_high_mode() const
 }
 
 /**
+ * @brief DriverUnitreeB1::get_current_high_mode returns the high-level mode reported by the robot.
+ * @return The current high-level mode.
+ */
+DriverUnitreeB1::HIGH_LEVEL_MODE DriverUnitreeB1::get_current_high_mode() const
+{
+    std::scoped_lock lock(data_mutex_);
+    return current_high_level_mode_;
+}
+
+/**
+ * @brief DriverUnitreeB1::get_current_gait_type returns the gait type reported by the robot.
+ * @return The current gait type.
+ */
+DriverUnitreeB1::GAIT_TYPE DriverUnitreeB1::get_current_gait_type() const
+{
+    std::scoped_lock lock(data_mutex_);
+    return current_gait_type_;
+}
+
+/**
+ * @brief DriverUnitreeB1::high_level_mode_to_string converts a high-level mode to a string.
+ * @param mode The high-level mode.
+ * @return The name of the mode, e.g. "TARGET_VELOCITY_WALKING".
+ */
+std::string DriverUnitreeB1::high_level_mode_to_string(const HIGH_LEVEL_MODE &mode)
+{
+    switch (mode) {
+    case HIGH_LEVEL_MODE::IDLE_DEFAULT_STAND: return "IDLE_DEFAULT_STAND";
+    case HIGH_LEVEL_MODE::FORCE_STAND: return "FORCE_STAND";
+    case HIGH_LEVEL_MODE::TARGET_VELOCITY_WALKING: return "TARGET_VELOCITY_WALKING";
+    case HIGH_LEVEL_MODE::PATH_MODE_WALKING: return "PATH_MODE_WALKING";
+    case HIGH_LEVEL_MODE::POSITION_STAND_DOWN: return "POSITION_STAND_DOWN";
+    case HIGH_LEVEL_MODE::POSITION_STAND_UP: return "POSITION_STAND_UP";
+    case HIGH_LEVEL_MODE::DAMPING_MODE: return "DAMPING_MODE";
+    case HIGH_LEVEL_MODE::RECOVERY_STAND: return "RECOVERY_STAND";
+    }
+    return "UNKNOWN";
+}
+
+/**
+ * @brief DriverUnitreeB1::gait_type_to_string converts a gait type to a string.
+ * @param gait_type The gait type.
+ * @return The name of the gait type, e.g. "TROT".
+ */
+std::string DriverUnitreeB1::gait_type_to_string(const GAIT_TYPE &gait_type)
+{
+    switch (gait_type) {
+    case GAIT_TYPE::IDLE: return "IDLE";
+    case GAIT_TYPE::TROT: return "TROT";
+    case GAIT_TYPE::TROT_RUNNING: return "TROT_RUNNING";
+    case GAIT_TYPE::CLIMB_STAIR: return "CLIMB_STAIR";
+    case GAIT_TYPE::TROT_OBSTACLE: return "TROT_OBSTACLE";
+    }
+    return "UNKNOWN";
+}
+
+/**
  * @brief DriverUnitreeB1::get_motion_time returns the elapsed time of the thread control loop.
  * @return
  */
@@ -844,11 +1083,12 @@ unsigned long long DriverUnitreeB1::get_motion_time() const
 
 
 /**
- * @brief DriverUnitreeB1::_robot_control callback method used by the thread control loop.
+ * @brief DriverUnitreeB1::_robot_control updates the robot state and sets the command according to the operation mode.
+ *        It is used by the control thread.
  */
 void DriverUnitreeB1::_robot_control()
 {
-    motiontime_ += 2;//motiontime_++;
+    motiontime_ += motiontime_increment_;
     _update_data_from_robot_state();
     switch (mode_)
     {
@@ -857,27 +1097,46 @@ void DriverUnitreeB1::_robot_control()
     case MODE::PositionControl:
         break;
     case MODE::VelocityControl:
-        if (level_ == LEVEL::LOW)
+        // The constructor rejects VelocityControl in low-level mode.
+        if (level_ == LEVEL::HIGH)
         {
-            throw std::runtime_error(std::string("RobotDriverUnitreeB1::_set_driver_mode. VelocityControl in low-level mode is not available. "));
-        }
-        else
-        { //HIGH LEVEL
             if (!finish_motion_to_deinitialize_)
             {
-                bool all_speeds_are_zero = are_approximately_equal(high_level_forward_speed_, 0.0) &&
-                                           are_approximately_equal(high_level_side_speed_, 0.0) &&
-                                           are_approximately_equal(high_level_yaw_speed_, 0.0);
+                double forward_speed;
+                double side_speed;
+                double yaw_speed;
+                double w;
+                double vx;
+                double vy;
+                TARGET_BEHAVIOR target_behavior;
+                {
+                    std::scoped_lock lock(data_mutex_);
+                    forward_speed = high_level_forward_speed_;
+                    side_speed = high_level_side_speed_;
+                    yaw_speed = high_level_yaw_speed_;
+                    w = high_level_angular_velocity_.vec3()(2);
+                    const VectorXd vec_linear_velocity = high_level_linear_velocity_.vec3();
+                    vx = vec_linear_velocity(0);
+                    vy = vec_linear_velocity(1);
+                    target_behavior = target_behavior_;
+                }
+                // Standing (or leaving the stand pose) takes priority over the target speeds.
+                if (_command_stand_or_leave_it(target_behavior, w, vx, vy))
+                    break;
+
+                bool all_speeds_are_zero = are_approximately_equal(forward_speed, 0.0) &&
+                                           are_approximately_equal(side_speed, 0.0) &&
+                                           are_approximately_equal(yaw_speed, 0.0);
+                if (all_speeds_are_zero)
+                {
+                    std::scoped_lock lock(data_mutex_);
+                    last_IMU_orientation_when_robot_stopped_ = IMU_orientation_;
+                }
                 bool force_stand_mode = flag_in_custom_flags(CUSTOM_FLAGS::FORCE_STAND_MODE_WHEN_HIGH_LEVEL_VELOCITIES_ARE_ZERO, custom_flags_);
                 if (all_speeds_are_zero)
                 {
                     if (force_stand_mode)
                     {
-                        VectorXd vec_angular_velocity = get_high_level_angular_velocity().vec3();
-                        double w = vec_angular_velocity(2);
-                        VectorXd vec_acceleration = get_high_level_linear_velocity().vec3();
-                        double vx = vec_acceleration(0);
-                        double vy = vec_acceleration(0);
                         // It the robot velocities are higher than a threshold, the FORCE_STAND mode can not stop the robot.
                         // Therefore, I first use TARGET_VELOCITY_WALKING to stop the robot and FORCE_STAND to stop the gait.
                         if (std::abs(w) >= speed_threshold_to_force_stand_mode_ ||
@@ -892,66 +1151,94 @@ void DriverUnitreeB1::_robot_control()
                 }
                 else
                 {
-                    _command_in_high_level_mode(HIGH_LEVEL_MODE::TARGET_VELOCITY_WALKING, high_level_forward_speed_,
-                                                                                          high_level_side_speed_,
-                                                                                          high_level_yaw_speed_);
+                    _command_in_high_level_mode(HIGH_LEVEL_MODE::TARGET_VELOCITY_WALKING, forward_speed,
+                                                                                          side_speed,
+                                                                                          yaw_speed);
                 }
 
 
             }else{
                 // This part of the code is executed when the driver is deinitialized.
-                static unsigned long long frozen_time = motiontime_;
+                // A standing robot first goes back to the neutral pose, so that it never walks with a tilted body.
+                if (_command_stand_or_leave_it(TARGET_BEHAVIOR::VELOCITY, 0.0, 0.0, 0.0))
+                    break;
+
+                // The start time belongs to this object (a function-local static would be shared by every
+                // instance and would never be reset).
+                if (!deinitialize_sequence_started_)
+                {
+                    deinitialize_start_time_ = motiontime_;
+                    deinitialize_sequence_started_ = true;
+                }
+                const unsigned long long frozen_time = deinitialize_start_time_;
+                const unsigned long long elapsed_time = motiontime_ - frozen_time;
+
+                // This thread runs every 2 ms with real-time priority, so each phase is reported only once.
+                auto enter_phase = [this](const int& phase, const std::string& message)
+                {
+                    const bool is_new_phase = (phase != deinitialize_phase_);
+                    if (is_new_phase)
+                    {
+                        deinitialize_phase_ = phase;
+                        if (verbosity_)
+                            std::cerr<<message<<std::endl;
+                    }
+                    return is_new_phase;
+                };
 
                 if (!LIE_DOWN_ROBOT_WHEN_DEINITIALIZE_)
                 {
                     // FAST PATH: no lie-down requirement.
                     // Just kill the walking velocity for a short window, then go idle.
-                    const int quick_stop_duration = quick_stop_duration_; // e.g. 500 instead of 3000
-
-                    if (motiontime_ >= frozen_time && motiontime_ < frozen_time + quick_stop_duration)
+                    if (elapsed_time < quick_stop_duration_)
                     {
-                        //std::cerr<<"Stopping (fast deinit)...  "<< frozen_time+quick_stop_duration-motiontime_<<std::endl;
+                        enter_phase(0, "Stopping (fast deinit)...");
                         _command_in_high_level_mode(HIGH_LEVEL_MODE::TARGET_VELOCITY_WALKING, 0, 0, 0);
                     }
                     else
                     {
-                        //std::cerr<<"IDLE (fast deinit)"<<std::endl;
+                        enter_phase(1, "IDLE (fast deinit)");
                         _command_in_high_level_mode(HIGH_LEVEL_MODE::IDLE_DEFAULT_STAND, 0, 0, 0);
                         the_robot_is_ready_to_deinitialize_ = true;
                     }
                 }
                 else{
                     // Original full sequence: stop -> stand up -> stand down -> damping -> idle
-                    const int deltatime = 3000;
-                    if (motiontime_>= frozen_time && motiontime_ < frozen_time+deltatime)
+                    const unsigned long long deltatime = lie_down_phase_duration_;
+                    if (elapsed_time < deltatime)
                     {
-                        std::cout<<"Stopping...  "<< frozen_time+deltatime-motiontime_<<std::endl;
+                        enter_phase(0, "Stopping...");
                         _command_in_high_level_mode(HIGH_LEVEL_MODE::TARGET_VELOCITY_WALKING, 0, 0, 0);
                     }
-                    else if (motiontime_>= frozen_time+deltatime && motiontime_ < frozen_time+2*deltatime)
+                    else if (elapsed_time < 2*deltatime)
                     {
-                        if (current_high_level_mode_ == HIGH_LEVEL_MODE::DAMPING_MODE)
+                        HIGH_LEVEL_MODE current_high_level_mode;
                         {
-                            std::cout<<"ROBOT IS DAMPING MODE. I WILL IGNORE THE POSITION_STAND_UP... "<<frozen_time + 2*deltatime -motiontime_<<std::endl;
+                            std::scoped_lock lock(data_mutex_);
+                            current_high_level_mode = current_high_level_mode_;
+                        }
+                        if (current_high_level_mode == HIGH_LEVEL_MODE::DAMPING_MODE)
+                        {
+                            enter_phase(1, "ROBOT IS DAMPING MODE. I WILL IGNORE THE POSITION_STAND_UP...");
                         }else
                         {
-                            std::cout<<"POSITION_STAND_UP... "<<frozen_time + 2*deltatime -motiontime_<<std::endl;
+                            enter_phase(1, "POSITION_STAND_UP...");
                             _command_in_high_level_mode(HIGH_LEVEL_MODE::POSITION_STAND_UP, 0, 0, 0);
                         }
                     }
-                    else if (motiontime_>= frozen_time+2*deltatime && motiontime_ < frozen_time+ 3*deltatime)
+                    else if (elapsed_time < 3*deltatime)
                     {
-                        std::cout<<"POSITION_STAND_DOWN... "<<frozen_time + 3*deltatime -motiontime_<<std::endl;
+                        enter_phase(2, "POSITION_STAND_DOWN...");
                         _command_in_high_level_mode(HIGH_LEVEL_MODE::POSITION_STAND_DOWN, 0, 0, 0);
                     }
-                    else if (motiontime_>= frozen_time+ 3*deltatime && motiontime_ < frozen_time+ 4*deltatime)
+                    else if (elapsed_time < 4*deltatime)
                     {
-                        std::cout<<"DAMPING_MODE... "<<frozen_time + 4*deltatime -motiontime_<<std::endl;
+                        enter_phase(3, "DAMPING_MODE...");
                         _command_in_high_level_mode(HIGH_LEVEL_MODE::DAMPING_MODE, 0, 0, 0);
                     }
                     else{
-                        show_high_mode();
-                        std::cout<<"IDLE"<<std::endl;
+                        if (enter_phase(4, "IDLE"))
+                            show_high_mode();
                         _command_in_high_level_mode(HIGH_LEVEL_MODE::IDLE_DEFAULT_STAND, 0, 0, 0);
                         the_robot_is_ready_to_deinitialize_ = true;
                     }
@@ -996,6 +1283,102 @@ void DriverUnitreeB1::_command_in_high_level_mode(const HIGH_LEVEL_MODE& high_le
 
 
 /**
+ * @brief DriverUnitreeB1::_command_force_stand sets the high_cmd_ struct to FORCE_STAND with the given pose and
+ *        sends it to the robot. The pose must already be within the ranges of the robot.
+ * @param roll The roll angle (rad).
+ * @param pitch The pitch angle (rad).
+ * @param yaw The yaw angle (rad).
+ * @param body_height_delta The body height with respect to the default height of the robot (m).
+ */
+void DriverUnitreeB1::_command_force_stand(const double &roll, const double &pitch, const double &yaw,
+                                           const double &body_height_delta)
+{
+    _initialize_high_cmd_variable();
+    impl_->high_cmd_.mode = high_level_mode_map_.at(HIGH_LEVEL_MODE::FORCE_STAND);
+    impl_->high_cmd_.euler.at(0) = roll;
+    impl_->high_cmd_.euler.at(1) = pitch;
+    impl_->high_cmd_.euler.at(2) = yaw;
+    impl_->high_cmd_.bodyHeight = body_height_delta;
+    impl_->udp_->SetSend(impl_->high_cmd_);
+}
+
+/**
+ * @brief DriverUnitreeB1::_command_stand_or_leave_it commands the robot while it stands, or while it leaves the
+ *        stand pose. It is used by the control thread.
+ *
+ *        - TARGET_BEHAVIOR::STAND: the robot walks with zero velocity until its velocities are below
+ *          speed_threshold_to_force_stand_mode_ (FORCE_STAND cannot stop a moving robot). From then on, it stands
+ *          (FORCE_STAND) with the target pose, whatever its measured velocities.
+ *        - TARGET_BEHAVIOR::VELOCITY after standing: the robot stands in the neutral pose for stand_exit_duration_,
+ *          as in unitree_legged_sdk/example/example_walk.cpp, so that it does not start walking with a tilted body.
+ *
+ * @param target_behavior The target behavior.
+ * @param w The measured yaw rate.
+ * @param vx The measured forward velocity.
+ * @param vy The measured side velocity.
+ * @return true if the robot was commanded; false if the robot neither stands nor leaves the stand pose, so the
+ *         caller commands it.
+ */
+bool DriverUnitreeB1::_command_stand_or_leave_it(const TARGET_BEHAVIOR &target_behavior,
+                                                 const double &w, const double &vx, const double &vy)
+{
+    if (target_behavior == TARGET_BEHAVIOR::STAND)
+    {
+        leaving_stand_ = false;
+        if (!standing_)
+        {
+            if (std::abs(w) >= speed_threshold_to_force_stand_mode_ ||
+                std::abs(vx)>= speed_threshold_to_force_stand_mode_ ||
+                std::abs(vy)>= speed_threshold_to_force_stand_mode_)
+            {
+                _command_in_high_level_mode(HIGH_LEVEL_MODE::TARGET_VELOCITY_WALKING, 0.0, 0.0, 0.0);
+                return true;
+            }
+            standing_ = true;
+            if (verbosity_)
+                std::cerr<<"DriverUnitreeB1. The robot is stopped. FORCE_STAND."<<std::endl;
+            // The orientation of the robot when it starts standing (the frame F_f of sas_tools).
+            std::scoped_lock lock(data_mutex_);
+            last_IMU_orientation_when_robot_stopped_ = IMU_orientation_;
+        }
+
+        double roll;
+        double pitch;
+        double yaw;
+        double body_height_delta;
+        {
+            std::scoped_lock lock(data_mutex_);
+            roll = stand_roll_;
+            pitch = stand_pitch_;
+            yaw = stand_yaw_;
+            body_height_delta = stand_body_height_delta_;
+        }
+        _command_force_stand(roll, pitch, yaw, body_height_delta);
+        return true;
+    }
+
+    if (!standing_)
+        return false;
+
+    if (!leaving_stand_)
+    {
+        leaving_stand_ = true;
+        leave_stand_start_time_ = motiontime_;
+        if (verbosity_)
+            std::cerr<<"DriverUnitreeB1. Leaving FORCE_STAND: neutral pose for "<<stand_exit_duration_<<" ms."<<std::endl;
+    }
+    if (motiontime_ - leave_stand_start_time_ < stand_exit_duration_)
+    {
+        _command_force_stand(0.0, 0.0, 0.0, 0.0);
+        return true;
+    }
+    standing_ = false;
+    leaving_stand_ = false;
+    return false;
+}
+
+
+/**
  * @brief DriverUnitreeB1::_show_status displays the driver status if the verbosity flag is enabled.
  */
 void DriverUnitreeB1::_show_status()
@@ -1006,12 +1389,14 @@ void DriverUnitreeB1::_show_status()
 
 /**
  * @brief DriverUnitreeB1::_update_data_from_robot_state callback method used in the thread related to the robot state.
+ *        It must be called without holding data_mutex_.
  */
 void DriverUnitreeB1::_update_data_from_robot_state()
 {
     if (level_ == LEVEL::LOW)
     {
         impl_->udp_->GetRecv(impl_->low_state_);
+        std::scoped_lock lock(data_mutex_);
         _update_joint_data(impl_->low_state_);
         _update_battery_data(impl_->low_state_);
         _update_IMU_data(impl_->low_state_);
@@ -1020,6 +1405,7 @@ void DriverUnitreeB1::_update_data_from_robot_state()
         tick_ = impl_->low_state_.tick;
     }else{
         impl_->udp_->GetRecv(impl_->high_state_);
+        std::scoped_lock lock(data_mutex_);
         _update_joint_data(impl_->high_state_);
         _update_battery_data(impl_->high_state_);
         _update_IMU_data(impl_->high_state_);
@@ -1027,7 +1413,14 @@ void DriverUnitreeB1::_update_data_from_robot_state()
                              impl_->high_state_.position.at(1)*j_+
                              impl_->high_state_.position.at(2)*k_;
         body_height_ = impl_->high_state_.bodyHeight;
-        current_high_level_mode_ = high_level_mode_map_inv_.at(impl_->high_state_.mode);
+        // An exception here would terminate the process from the thread. Thus, a mode or gait type that is
+        // not in the map (e.g., an undocumented value of the firmware) keeps the last known value.
+        const auto mode = high_level_mode_map_inv_.find(impl_->high_state_.mode);
+        if (mode != high_level_mode_map_inv_.end())
+            current_high_level_mode_ = mode->second;
+        const auto gait_type = gait_type_map_inv_.find(impl_->high_state_.gaitType);
+        if (gait_type != gait_type_map_inv_.end())
+            current_gait_type_ = gait_type->second;
 
         high_level_linear_velocity_  = impl_->high_state_.velocity.at(0)*i_+
                                        impl_->high_state_.velocity.at(1)*j_;
@@ -1045,13 +1438,139 @@ void DriverUnitreeB1::_update_data_from_robot_state()
  */
 void DriverUnitreeB1::_robot_update()
 {
-    motiontime_++;
+    motiontime_ += motiontime_increment_;
     _update_data_from_robot_state();
     if (finish_motion_to_deinitialize_)
         the_robot_is_ready_to_deinitialize_ = true;
 }
 
 
+
+
+/**
+ * @brief DriverUnitreeB1::_start_state_thread starts the thread that receives the robot state. This thread
+ *        sends the current command without changing it, so it can not move the robot.
+ */
+void DriverUnitreeB1::_start_state_thread()
+{
+    if (state_thread_ && state_thread_->is_running())
+        return;
+
+    state_thread_ = std::make_unique<marinholab::sas::core::ThreadManager>(
+        "b1_state",
+        dt_,
+        [this](){_state_loop_callback();},
+        thread_priority_,
+        -1);
+    state_thread_->start();
+}
+
+/**
+ * @brief DriverUnitreeB1::_stop_state_thread stops and releases the state thread, if one is running.
+ */
+void DriverUnitreeB1::_stop_state_thread()
+{
+    if (state_thread_)
+    {
+        state_thread_->stop();
+        state_thread_.reset();
+    }
+}
+
+/**
+ * @brief DriverUnitreeB1::_state_loop_callback runs one tick of the state thread: receives the robot state,
+ *        updates the robot data, and sends the current command.
+ */
+void DriverUnitreeB1::_state_loop_callback()
+{
+    try
+    {
+        impl_->udp_->Recv();
+        _robot_update();
+        impl_->udp_->Send();
+        _update_udp_status();
+    }
+    catch (const std::exception& e)
+    {
+        // Nothing can catch an exception thrown from this thread.
+        _report_loop_exception("state", e.what());
+    }
+}
+
+/**
+ * @brief DriverUnitreeB1::_start_control_thread starts the thread that commands the robot.
+ */
+void DriverUnitreeB1::_start_control_thread()
+{
+    if (control_thread_ && control_thread_->is_running())
+        return;
+
+    control_thread_ = std::make_unique<marinholab::sas::core::ThreadManager>(
+        "b1_control",
+        dt_,
+        [this](){_control_loop_callback();},
+        thread_priority_,
+        -1);
+    control_thread_->start();
+}
+
+/**
+ * @brief DriverUnitreeB1::_stop_control_thread stops and releases the control thread, if one is running.
+ *        When this method returns, the control thread no longer commands the robot.
+ */
+void DriverUnitreeB1::_stop_control_thread()
+{
+    if (control_thread_)
+    {
+        control_thread_->stop();
+        control_thread_.reset();
+    }
+}
+
+/**
+ * @brief DriverUnitreeB1::_control_loop_callback runs one tick of the control thread: receives the robot state,
+ *        sets the command according to the operation mode, and sends it. If an exception is thrown, the robot
+ *        is commanded to stop walking.
+ */
+void DriverUnitreeB1::_control_loop_callback()
+{
+    try
+    {
+        impl_->udp_->Recv();
+        _robot_control();
+    }
+    catch (const std::exception& e)
+    {
+        // Nothing can catch an exception thrown from this thread. Thus, the safest action is to stop the robot.
+        _report_loop_exception("control", e.what());
+        try
+        {
+            _command_in_high_level_mode(HIGH_LEVEL_MODE::TARGET_VELOCITY_WALKING, 0, 0, 0);
+        }
+        catch (const std::exception& e_stop)
+        {
+            _report_loop_exception("control", e_stop.what());
+        }
+    }
+    impl_->udp_->Send();
+    _update_udp_status();
+}
+
+/**
+ * @brief DriverUnitreeB1::_report_loop_exception reports the first exception caught in a thread callback and
+ *        requests the shutdown. The callbacks run every 2 ms, so the following exceptions are not reported.
+ * @param thread_name The name of the thread.
+ * @param what The message of the exception.
+ */
+void DriverUnitreeB1::_report_loop_exception(const std::string &thread_name, const std::string &what)
+{
+    if (!loop_exception_reported_.exchange(true))
+    {
+        std::cerr<<"DriverUnitreeB1::_report_loop_exception. Exception in the "<<thread_name
+                 <<" thread: "<<what<<". Requesting shutdown."<<std::endl;
+        shutdown_signaler_->shutdown();
+    }
+}
 
 
 /**
@@ -1065,33 +1584,33 @@ void DriverUnitreeB1::_update_joint_data(const T &state)
     for (int i = 0; i<3;i++)
     {
         // Update the joint positions
-        qFR_(i) = state.motorState[impl_->FR_index_.at(i)].q;
-        qFL_(i) = state.motorState[impl_->FL_index_.at(i)].q;
-        qRL_(i) = state.motorState[impl_->RL_index_.at(i)].q;
-        qRR_(i) = state.motorState[impl_->RR_index_.at(i)].q;
+        qFR_(i) = state.motorState.at(impl_->FR_index_.at(i)).q;
+        qFL_(i) = state.motorState.at(impl_->FL_index_.at(i)).q;
+        qRL_(i) = state.motorState.at(impl_->RL_index_.at(i)).q;
+        qRR_(i) = state.motorState.at(impl_->RR_index_.at(i)).q;
 
         // Update the joint velocities
-        qFR_dot_(i) = state.motorState[impl_->FR_index_.at(i)].dq;
-        qFL_dot_(i) = state.motorState[impl_->FL_index_.at(i)].dq;
-        qRL_dot_(i) = state.motorState[impl_->RL_index_.at(i)].dq;
-        qRR_dot_(i) = state.motorState[impl_->RR_index_.at(i)].dq;
+        qFR_dot_(i) = state.motorState.at(impl_->FR_index_.at(i)).dq;
+        qFL_dot_(i) = state.motorState.at(impl_->FL_index_.at(i)).dq;
+        qRL_dot_(i) = state.motorState.at(impl_->RL_index_.at(i)).dq;
+        qRR_dot_(i) = state.motorState.at(impl_->RR_index_.at(i)).dq;
 
         // Update the joint accelerations
-        qFR_ddot_(i) = state.motorState[impl_->FR_index_.at(i)].ddq;
-        qFL_ddot_(i) = state.motorState[impl_->FL_index_.at(i)].ddq;
-        qRL_ddot_(i) = state.motorState[impl_->RL_index_.at(i)].ddq;
-        qRR_ddot_(i) = state.motorState[impl_->RR_index_.at(i)].ddq;
+        qFR_ddot_(i) = state.motorState.at(impl_->FR_index_.at(i)).ddq;
+        qFL_ddot_(i) = state.motorState.at(impl_->FL_index_.at(i)).ddq;
+        qRL_ddot_(i) = state.motorState.at(impl_->RL_index_.at(i)).ddq;
+        qRR_ddot_(i) = state.motorState.at(impl_->RR_index_.at(i)).ddq;
 
         // Update the estimated joint torques output
-        tauFR_(i) = state.motorState[impl_->FR_index_.at(i)].tauEst;
-        tauFL_(i) = state.motorState[impl_->FL_index_.at(i)].tauEst;
-        tauRL_(i) = state.motorState[impl_->RL_index_.at(i)].tauEst;
-        tauRR_(i) = state.motorState[impl_->RR_index_.at(i)].tauEst;
+        tauFR_(i) = state.motorState.at(impl_->FR_index_.at(i)).tauEst;
+        tauFL_(i) = state.motorState.at(impl_->FL_index_.at(i)).tauEst;
+        tauRL_(i) = state.motorState.at(impl_->RL_index_.at(i)).tauEst;
+        tauRR_(i) = state.motorState.at(impl_->RR_index_.at(i)).tauEst;
 
-        temperatureFR_(i) = state.motorState[impl_->FR_index_.at(i)].temperature;
-        temperatureFL_(i) = state.motorState[impl_->FL_index_.at(i)].temperature;
-        temperatureRL_(i) = state.motorState[impl_->RL_index_.at(i)].temperature;
-        temperatureRR_(i) = state.motorState[impl_->RR_index_.at(i)].temperature;
+        temperatureFR_(i) = state.motorState.at(impl_->FR_index_.at(i)).temperature;
+        temperatureFL_(i) = state.motorState.at(impl_->FL_index_.at(i)).temperature;
+        temperatureRL_(i) = state.motorState.at(impl_->RL_index_.at(i)).temperature;
+        temperatureRR_(i) = state.motorState.at(impl_->RR_index_.at(i)).temperature;
     }
 }
 
@@ -1114,6 +1633,8 @@ void DriverUnitreeB1::_update_IMU_data(const T &state)
     IMU_accelerometer_  = state.imu.accelerometer.at(0)*i_+
                           state.imu.accelerometer.at(1)*j_+
                           state.imu.accelerometer.at(2)*k_;
+
+    IMU_rpy_ << state.imu.rpy.at(0), state.imu.rpy.at(1), state.imu.rpy.at(2);
 }
 
 /**

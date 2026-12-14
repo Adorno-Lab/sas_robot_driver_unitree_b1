@@ -49,7 +49,8 @@ private:
     };
     RobotConfiguration configuration_;
     std::shared_ptr<DriverUnitreeB1> unitree_b1_driver_;
-    std::atomic_bool* st_break_loops_;
+    // Set by the SIGINT handler (through break_loops) or by the driver after an exception in its threads.
+    std::shared_ptr<marinholab::sas::core::ShutdownSignaler> shutdown_signaler_;
 
 public:
     MainWindow(std::atomic_bool *break_loops, QWidget *parent = nullptr);
@@ -111,6 +112,7 @@ private:
 
 
     Eigen::Vector3d _compute_euler_angles_from_unit_quaternion(const DQ& r) const;
+    DriverUnitreeB1::TARGET_BEHAVIOR _get_target_behavior_from_dial() const;
 
 
 

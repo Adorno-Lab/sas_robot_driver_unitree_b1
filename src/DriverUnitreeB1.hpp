@@ -25,7 +25,15 @@
 
 #pragma once
 #include <dqrobotics/DQ.h>
+#include <marinholab/sas/core/sas_shutdown_signaler.hpp>
+#include <marinholab/sas/core/sas_thread_manager.hpp>
+#include <atomic>
 #include <memory>
+#include <mutex>
+#include <string>
+#include <tuple>
+#include <unordered_map>
+#include <vector>
 
 
 
@@ -33,21 +41,22 @@
 using namespace DQ_robotics;
 using namespace Eigen;
 
+/**
+ * @brief Driver for the Unitree B1 quadruped, built on the Unitree legged SDK (UDP communication).
+ *
+ * @details Threading model. Each thread runs one complete UDP cycle per tick (receive, update the
+ *          robot state, command, send), so the send and receive steps never run concurrently:
+ *          - state_thread_ (a ThreadManager) receives the robot state and sends the current command
+ *            without changing it. It runs from connect() until a control mode takes over in
+ *            initialize() (or for the whole session in MODE::None).
+ *          - control_thread_ (a ThreadManager) also commands the robot according to the selected MODE.
+ *            It runs from initialize() until deinitialize().
+ *          The robot state and the high-level speed references are guarded by data_mutex_, so the
+ *          getters and setters are safe to call from any thread.
+ */
 class DriverUnitreeB1
 {
-protected:
-    std::atomic_bool* st_break_loops_;
-private:
-    enum class STATUS{
-        IDLE,
-        CONNECTED,
-        INITIALIZED,
-        DEINITIALIZED,
-        DISCONNECTED,
-    };
-    STATUS current_status_{STATUS::IDLE};
-    std::string status_msg_;
-
+public:
     enum class HIGH_LEVEL_MODE{
         IDLE_DEFAULT_STAND, // 0. idle, default stand
         FORCE_STAND,        // 1. force stand (controlled by dBodyHeight + ypr)
@@ -58,6 +67,28 @@ private:
         DAMPING_MODE,         // 7. damping mode
         RECOVERY_STAND        // 9. recovery stand
     };
+
+    enum class GAIT_TYPE{ // 0.idle  1.trot  2.trot running  3.climb stair  4.trot obstacle
+        IDLE,
+        TROT,
+        TROT_RUNNING,
+        CLIMB_STAIR,
+        TROT_OBSTACLE
+    };
+
+private:
+    std::shared_ptr<marinholab::sas::core::ShutdownSignaler> shutdown_signaler_;
+
+    enum class STATUS{
+        IDLE,
+        CONNECTED,
+        INITIALIZED,
+        DEINITIALIZED,
+        DISCONNECTED,
+    };
+    STATUS current_status_{STATUS::IDLE};
+    std::string status_msg_;
+
     const std::unordered_map<HIGH_LEVEL_MODE, uint8_t> high_level_mode_map_ =
         {
         {HIGH_LEVEL_MODE::IDLE_DEFAULT_STAND,      0},
@@ -81,11 +112,23 @@ private:
         {9, HIGH_LEVEL_MODE::RECOVERY_STAND         },
         };
 
-    HIGH_LEVEL_MODE current_high_level_mode_;
+    HIGH_LEVEL_MODE current_high_level_mode_{HIGH_LEVEL_MODE::IDLE_DEFAULT_STAND};
+
+    const std::unordered_map<uint8_t, GAIT_TYPE> gait_type_map_inv_ =
+        {
+        {0, GAIT_TYPE::IDLE},
+        {1, GAIT_TYPE::TROT},
+        {2, GAIT_TYPE::TROT_RUNNING},
+        {3, GAIT_TYPE::CLIMB_STAIR},
+        {4, GAIT_TYPE::TROT_OBSTACLE},
+        };
+    GAIT_TYPE current_gait_type_{GAIT_TYPE::IDLE}; // Reported by the robot in the high-level state
     void _command_in_high_level_mode(const HIGH_LEVEL_MODE& high_level_mode,
                                      const double& forward_vel,
                                      const double& side_vel,
                                      const double& yaw_speed);
+    void _command_force_stand(const double& roll, const double& pitch, const double& yaw,
+                              const double& body_height_delta);
 
 
 
@@ -102,6 +145,14 @@ public:
     enum class LEVEL{HIGH, LOW};
     LEVEL level_;
     enum class BRANCH{FR, FL, RR, RL};
+
+    /**
+     * @brief What the control thread commands in MODE::VelocityControl (high level).
+     *   - VELOCITY: the robot walks with the target speeds (see set_high_level_speed()).
+     *   - STAND: the robot stops, and then stands (FORCE_STAND) with the target pose (see
+     *     set_high_level_stand_euler_angles() and set_high_level_stand_body_height()).
+     */
+    enum class TARGET_BEHAVIOR{VELOCITY, STAND};
 
 
 public:
@@ -120,6 +171,12 @@ private:
     double high_level_side_speed_{0};
     double high_level_yaw_speed_{0};
 
+    TARGET_BEHAVIOR target_behavior_{TARGET_BEHAVIOR::VELOCITY};
+    double stand_roll_{0};
+    double stand_pitch_{0};
+    double stand_yaw_{0};
+    double stand_body_height_delta_{0};
+
     std::string ip_ {"0.0.0"};
     int port_{0};
 
@@ -128,17 +185,45 @@ private:
     int timeout_in_milliseconds_;
     bool LIE_DOWN_ROBOT_WHEN_DEINITIALIZE_;
     unsigned long long quick_stop_duration_ = 1500; //  smaller = faster to deinitialize, but less controlled stop
+    const unsigned long long lie_down_phase_duration_ = 3000; // Duration of each phase of the lie-down sequence (ms)
+    const unsigned long long deinitialize_timeout_margin_ = 3000; // Extra time (ms) deinitialize() waits for the stop sequence
+
+    // Ranges of the HighCmd velocities (see unitree_legged_sdk/comm.h)
+    const double max_forward_speed_ = 1.2;
+    const double min_forward_speed_ = -0.8;
+    const double max_side_speed_ = 0.25;
+    const double max_yaw_speed_ = 0.75;
+
+    // Ranges of the HighCmd FORCE_STAND pose (see unitree_legged_sdk/comm.h)
+    const double max_stand_roll_ = 0.3;
+    const double max_stand_pitch_ = 0.3;
+    const double max_stand_yaw_ = 0.6;
+    const double max_stand_body_height_delta_ = 0.16;
+
+    // Time (ms) in the neutral FORCE_STAND pose before walking again after TARGET_BEHAVIOR::STAND, as in
+    // unitree_legged_sdk/example/example_walk.cpp.
+    const unsigned long long stand_exit_duration_ = 1000;
 
     MODE mode_{MODE::None};
 
     float dt_{0.002};
-    unsigned long long motiontime_{0};
+    // Elapsed time (ms) added to motiontime_ in each tick of the threads
+    const unsigned long long motiontime_increment_ = 2;
+    const marinholab::sas::core::ThreadManager::PRIORITY thread_priority_ =
+        marinholab::sas::core::ThreadManager::PRIORITY::REALTIME;
+    std::atomic<unsigned long long> motiontime_{0};
     uint32_t tick_{0}; //real-time from motion controller
 
     int state_of_charge_{0}; // Battery status (0-100%)
 
-    bool communication_established_{false};
+    std::atomic<bool> communication_established_{false};
     std::vector<unsigned long long> upd_status_{0,0,0,0,0,0,0};
+    // upd_status_ is written by both the UDP send and the UDP receive threads.
+    mutable std::mutex udp_status_mutex_;
+
+    // Protects the robot state and the high-level speed references, which are written by the
+    // SDK loop threads and read by the user thread (and vice versa).
+    mutable std::mutex data_mutex_;
 
 
     //std::atomic<bool> finish_control_loop_{false};
@@ -147,9 +232,27 @@ private:
     std::atomic<bool> finish_motion_to_deinitialize_{false};
     std::atomic<bool> the_robot_is_ready_to_deinitialize_{false};
 
-    DQ IMU_orientation_{1};
+    // Used only by the control loop thread to time the stop sequence of deinitialize().
+    bool deinitialize_sequence_started_{false};
+    unsigned long long deinitialize_start_time_{0};
+    int deinitialize_phase_{-1};
+
+    // Used only by the control loop thread. standing_ is true from the moment the robot is stopped and
+    // commanded in FORCE_STAND (TARGET_BEHAVIOR::STAND) until it has spent stand_exit_duration_ in the neutral
+    // pose after the target behavior changed. Thus, the robot does not switch between walking and standing
+    // because of noise in the measured velocities, and it never walks with a tilted body.
+    std::atomic<bool> standing_{false};
+    bool leaving_stand_{false};
+    unsigned long long leave_stand_start_time_{0};
+    bool _command_stand_or_leave_it(const TARGET_BEHAVIOR& target_behavior,
+                                    const double& w, const double& vx, const double& vy);
+
+    DQ IMU_orientation_{0}; // DQ(0) until the first message of the robot arrives
     DQ IMU_gyroscope_{0};
     DQ IMU_accelerometer_{0};
+    Vector3d IMU_rpy_ = Vector3d::Zero();
+    // IMU orientation while the commanded high-level speeds are zero. It is kept while the robot walks.
+    DQ last_IMU_orientation_when_robot_stopped_{1};
 
     DQ odometry_position_{0};
     double body_height_{0};
@@ -209,8 +312,21 @@ private:
 
     void _robot_control();
     void _robot_update();
-    void _UDPRecv();
-    void _UDPSend();
+
+    //-------To handle the threads-----------------
+    std::unique_ptr<marinholab::sas::core::ThreadManager> state_thread_;
+    void _start_state_thread();
+    void _stop_state_thread();
+    void _state_loop_callback();
+
+    std::unique_ptr<marinholab::sas::core::ThreadManager> control_thread_;
+    void _start_control_thread();
+    void _stop_control_thread();
+    void _control_loop_callback();
+
+    // Used only by the threads, to report the first exception caught in their callbacks and request the shutdown.
+    std::atomic<bool> loop_exception_reported_{false};
+    void _report_loop_exception(const std::string& thread_name, const std::string& what);
 
     void _update_udp_status();
 
@@ -225,9 +341,10 @@ private:
 
 public:
     DriverUnitreeB1() = delete;
+    ~DriverUnitreeB1();
     DriverUnitreeB1(const DriverUnitreeB1&) = delete;
     DriverUnitreeB1& operator= (const DriverUnitreeB1&) = delete;
-    DriverUnitreeB1(std::atomic_bool* st_break_loops,
+    DriverUnitreeB1(const std::shared_ptr<marinholab::sas::core::ShutdownSignaler>& shutdown_signaler,
                     const MODE& mode = MODE::None,
                     const LEVEL& level = LEVEL::HIGH,
                     const bool& verbosity = true,
@@ -262,6 +379,8 @@ public:
     VectorXd get_joint_temperatures(const BRANCH& branch) const;
 
     DQ get_IMU_orientation() const;
+    Vector3d get_IMU_rpy_angles() const;
+    DQ get_last_IMU_orientation_when_robot_stopped() const;
     DQ get_IMU_gyroscope() const;
     DQ get_IMU_accelerometer() const;
     DQ get_IMU_pose() const;
@@ -284,9 +403,20 @@ public:
                               const double& yaw_speed = 0);
 
     double get_high_level_forward_speed_reference() const;
+
+    void set_target_behavior(const TARGET_BEHAVIOR& target_behavior);
+    TARGET_BEHAVIOR get_target_behavior() const;
+    void set_high_level_stand_euler_angles(const double& roll, const double& pitch, const double& yaw);
+    void set_high_level_stand_body_height(const double& body_height_delta);
+    std::tuple<double, double, double, double> get_high_level_stand_pose_reference() const;
+    bool is_standing() const;
     double get_high_level_yaw_speed_reference() const;
 
     void show_high_mode() const;
+    HIGH_LEVEL_MODE get_current_high_mode() const;
+    GAIT_TYPE get_current_gait_type() const;
+    static std::string high_level_mode_to_string(const HIGH_LEVEL_MODE& mode);
+    static std::string gait_type_to_string(const GAIT_TYPE& gait_type);
     unsigned long long get_motion_time() const;
 
 
