@@ -168,6 +168,13 @@ public:
     DQ get_measured_twist() override;
 
     /**
+     * @brief get_battery_percentage Returns the state of charge of the battery reported by the B1 (bms.SOC of its
+     *        state). Supported in every mode (MODE::NONE too).
+     * @return The state of charge, in percent ([0, 100]), or NaN until the first message of the robot arrives.
+     */
+    double get_battery_percentage() override;
+
+    /**
      * @brief get_supported_high_level_modes Returns IDLE, STANDING, and WALKING in MODE::VELOCITY_CONTROL, and
      *        IDLE in MODE::NONE.
      */
@@ -175,8 +182,8 @@ public:
 
     /**
      * @brief is_supported In MODE::VELOCITY_CONTROL, returns true for LEGGED_FUNCTIONALITY::TWIST, BASE_HEIGHT,
-     *        BASE_ORIENTATION, and MEASURED_TWIST, and false for BASE_HEIGHT_WHILE_WALKING. In MODE::NONE, only
-     *        MEASURED_TWIST is supported (a state reading).
+     *        BASE_ORIENTATION, MEASURED_TWIST, and BATTERY, and false for BASE_HEIGHT_WHILE_WALKING. In MODE::NONE,
+     *        only MEASURED_TWIST and BATTERY are supported (state readings).
      */
     bool is_supported(const LEGGED_FUNCTIONALITY& functionality) const override;
 

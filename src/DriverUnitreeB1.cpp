@@ -222,6 +222,17 @@ int DriverUnitreeB1::get_state_of_charge() const
 }
 
 /**
+ * @brief DriverUnitreeB1::is_state_of_charge_available returns true once the state of charge comes from a message of
+ *        the robot (get_state_of_charge() returns 0 before).
+ * @return true if get_state_of_charge() returns a reading of the robot.
+ */
+bool DriverUnitreeB1::is_state_of_charge_available() const
+{
+    std::scoped_lock lock(data_mutex_);
+    return state_of_charge_received_;
+}
+
+/**
  * @brief DriverUnitreeB1::get_status_message returns the status message of the driver.
  * @return
  */
@@ -1644,8 +1655,10 @@ void DriverUnitreeB1::_update_IMU_data(const T &state)
 template<typename T>
 void DriverUnitreeB1::_update_battery_data(const T &state)
 {
-    // Update the battery status
+    // Update the battery status. Before the first message of the robot, the state is zero.
     state_of_charge_ = state.bms.SOC;
+    if (communication_established_)
+        state_of_charge_received_ = true;
 }
 
 

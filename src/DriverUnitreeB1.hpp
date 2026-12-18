@@ -215,6 +215,7 @@ private:
     uint32_t tick_{0}; //real-time from motion controller
 
     int state_of_charge_{0}; // Battery status (0-100%)
+    bool state_of_charge_received_{false}; // state_of_charge_ comes from a message of the robot
 
     std::atomic<bool> communication_established_{false};
     std::vector<unsigned long long> upd_status_{0,0,0,0,0,0,0};
@@ -360,6 +361,7 @@ public:
     int get_motiontime() const;
     uint32_t get_realtime_controller() const;
     int get_state_of_charge() const;
+    bool is_state_of_charge_available() const;
     std::string get_status_message() const;
 
     std::vector<unsigned long long> get_udp_status();
